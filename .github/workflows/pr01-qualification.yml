@@ -1,0 +1,183 @@
+name: PR01 isolated qualification
+on:
+  push:
+    branches: [ci/pr01-qualification]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    name: ${{ matrix.label }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: parent, os: ubuntu-latest, ref: c86631087824368de2c88ce16620630a28bb11be }
+          - { label: candidate, os: ubuntu-latest, ref: 01280d2a663de551832b6f335a3569cf13fee282 }
+          - { label: parent, os: windows-latest, ref: c86631087824368de2c88ce16620630a28bb11be }
+          - { label: candidate, os: windows-latest, ref: 01280d2a663de551832b6f335a3569cf13fee282 }
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.ref }}"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify tracked sources unchanged after setup
+        shell: bash
+        run: git diff --exit-code HEAD -- bin/node/versions.json bin/llama.cpp/versions.json scripts/setup test/core/integration test/agent/unit/react-llm-duty.spec.ts test/core/unit/telemetry-contract.spec.ts test/onboarding/unit/connection-command.spec.ts test/onboarding/unit/fellows-discovery.spec.ts
+
+      - name: Characterize Linux failures (compare logs, not job status)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: pnpm exec cross-env LEON_NODE_ENV=testing vitest run --config vitest.config.ts test/agent/unit/react-llm-duty.spec.ts test/core/unit/telemetry-contract.spec.ts test/onboarding/unit/connection-command.spec.ts
+
+      - name: Characterize Windows failures (compare logs, not job status)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        env:
+          LEON_NODE_ENV: testing
+        run: pnpm exec vitest run --config vitest.config.ts test/onboarding/unit/fellows-discovery.spec.ts
+
+      - name: Native runtime and downloader integration
+        if: runner.os == 'Linux' && matrix.label == 'candidate'
+        run: pnpm exec cross-env LEON_NODE_ENV=testing vitest run --config vitest.config.ts test/core/integration/runtime-setup.spec.ts test/core/integration/llamacpp-install.spec.ts test/core/integration/network-helper.spec.ts --maxWorkers=2
+
+      - name: Cold managed Node.js and llama.cpp CPU provisioning
+        if: "!cancelled() && runner.os == 'Linux' && matrix.label == 'candidate' && steps.install.outcome == 'success'"
+        shell: bash
+        env:
+          LEON_SETUP_PROGRESS: json
+          LEON_DOWNLOAD_REGION: global
+        run: |
+          export LEON_HOME="$RUNNER_TEMP/leon-pr01-cold"
+          unset LEON_NODE_PATH LEON_PNPM_PATH LEON_PYTHON_PATH LEON_UV_PATH
+          test ! -e "$LEON_HOME"
+          cat > .pr01-cold-check.mjs <<'PR01_COLD'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs'
+          import path from 'node:path'
+          import { createHash } from 'node:crypto'
+          import { execFileSync } from 'node:child_process'
+          import { FileHelper } from './server/src/helpers/file-helper.ts'
+          import setupNode from './scripts/setup/setup-node.js'
+          import setupLlamaCPP from './scripts/setup/setup-llama-cpp.js'
+          import { NODE_INSTALL_PATH, NODE_MANIFEST_PATH, NODE_VERSION, LLAMACPP_BUILD_MANIFEST_PATH, LLAMACPP_BUILD_PATH, LLAMACPP_RELEASE_VERSION } from './server/src/constants.ts'
+          
+          assert.equal(process.platform, 'linux')
+          assert.equal(process.arch, 'x64')
+          assert.equal(fs.existsSync(NODE_INSTALL_PATH), false)
+          assert.equal(fs.existsSync(LLAMACPP_BUILD_MANIFEST_PATH), false)
+          const nodePins = JSON.parse(fs.readFileSync('bin/node/versions.json', 'utf8')).sha256
+          const llamaPins = JSON.parse(fs.readFileSync('bin/llama.cpp/versions.json', 'utf8')).sha256
+          const pins = { ...nodePins, ...llamaPins }
+          const verified = new Set()
+          const extracted = new Set()
+          const download = FileHelper.downloadFile.bind(FileHelper)
+          const extract = FileHelper.extractArchive.bind(FileHelper)
+          FileHelper.downloadFile = async (url, destination, options) => {
+            const name = path.basename(new URL(url).pathname)
+            assert.match(pins[name], /^[a-f0-9]{64}$/i)
+            assert.equal(options?.sha256, pins[name])
+            await download(url, destination, options)
+            const hash = createHash('sha256')
+            for await (const chunk of fs.createReadStream(destination)) hash.update(chunk)
+            assert.equal(hash.digest('hex'), pins[name])
+            verified.add(destination)
+            console.log('REAL DOWNLOAD VERIFIED', name, pins[name])
+          }
+          FileHelper.extractArchive = async (archive, target, options) => {
+            assert(verified.has(archive), 'archive must be verified before extraction')
+            await extract(archive, target, options)
+            extracted.add(archive)
+            console.log('REAL EXTRACTION COMPLETE', path.basename(archive))
+          }
+          await setupNode()
+          assert.equal(JSON.parse(fs.readFileSync(NODE_MANIFEST_PATH, 'utf8')).version, NODE_VERSION)
+          assert.equal(execFileSync(path.join(NODE_INSTALL_PATH, 'bin', 'node'), ['--version'], {encoding:'utf8',timeout:10000}).trim(), 'v' + NODE_VERSION)
+          assert.equal(await setupLlamaCPP({hasGPU:false,graphicsComputeAPI:'cpu'}), true)
+          const manifest = JSON.parse(fs.readFileSync(LLAMACPP_BUILD_MANIFEST_PATH, 'utf8'))
+          assert.equal(manifest.version, LLAMACPP_RELEASE_VERSION)
+          const dir = path.join(LLAMACPP_BUILD_PATH, manifest.runtimePath)
+          for (const name of ['llama-server', 'llama-fit-params']) {
+            execFileSync(path.join(dir,name), ['--version'], {stdio:'inherit',timeout:10000})
+          }
+          assert.deepEqual([...verified].map(x=>path.basename(x)).sort(), ['node-v'+NODE_VERSION+'-linux-x64.tar.xz','llama-'+LLAMACPP_RELEASE_VERSION+'-bin-ubuntu-x64.tar.gz'].sort())
+          assert.equal(extracted.size, 2)
+          console.log('PR01 COLD MANAGED RUNTIMES PASS')
+          PR01_COLD
+          node --import @oxc-node/core/register .pr01-cold-check.mjs
