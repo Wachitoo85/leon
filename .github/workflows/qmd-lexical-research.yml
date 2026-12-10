@@ -1,0 +1,168 @@
+name: QMD lexical research
+on:
+  push:
+    branches: [ci/qmd-lexical-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: c86631087824368de2c88ce16620630a28bb11be
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "c86631087824368de2c88ce16620630a28bb11be"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src/core/memory-manager package.json pnpm-lock.yaml
+
+      - name: Native QMD lexical probe with synthetic data
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+        run: |
+          export LEON_HOME="$RUNNER_TEMP/qmd-research-home"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/qmd-research-cache"
+          test ! -e "$LEON_HOME"
+          test ! -e "$XDG_CACHE_HOME"
+          cat > .qmd-lexical-probe.mjs <<'QMD_PROBE'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs/promises'
+          import path from 'node:path'
+          import QMDBackend from './server/src/core/memory-manager/qmd-backend.ts'
+          import { buildLexicalSearchQuery } from './server/src/core/memory-manager/qmd/qmd-retrieval.ts'
+          import { getQMDStore, runQMDStoreSearch, closeQMDStore } from './server/src/core/memory-manager/qmd/qmd-store.ts'
+          import { getProfilePaths } from './server/src/core/profile-runtime/profile-paths.ts'
+          
+          const profile = 'qmd-lexical-probe'
+          const indexName = 'leon-memory-' + profile
+          const p = getProfilePaths(profile)
+          const collections = [
+            {name:'context',dir:p.context},
+            {name:'memory-persistent',dir:path.join(p.memory,'persistent')},
+            {name:'memory-daily',dir:path.join(p.memory,'daily')},
+            {name:'memory-discussion',dir:path.join(p.memory,'discussion')}
+          ]
+          const corpus = [
+            [1,'atlas.md','# Atlas project\nThe Atlas project uses a cobalt compass for navigation. The project is paused until new data arrives.\n'],
+            [1,'study.md','# Studio\nLo studio delle medie mobili è sospeso in attesa dei dati.\n'],
+            [1,'garden.md','# Garden\nGarden plants need water in summer.\n'],
+            [2,'plans.md','# Current plans\nCurrent priorities include updating the installation and checking unresolved issues.\n'],
+            [0,'out-of-scope.md','# Atlas compass\nA cobalt compass is a navigation instrument.\n']
+          ]
+          for (const c of collections) await fs.mkdir(c.dir,{recursive:true})
+          for (const [i,name,body] of corpus) await fs.writeFile(path.join(collections[i].dir,name),body,'utf8')
+          const backend = new QMDBackend(profile)
+          const version = JSON.parse(await fs.readFile('node_modules/@tobilu/qmd/package.json','utf8')).version
+          assert.equal(version,'2.9.0')
+          console.log('QMD_PROBE_VERSION',version,process.version)
+          const cases = [
+           {id:'en',ns:'memory_persistent',col:'memory-persistent',doc:'atlas.md',control:'Atlas compass',natural:'What did we decide about the Atlas navigation project and its compass?'},
+           {id:'it',ns:'memory_persistent',col:'memory-persistent',doc:'study.md',control:'medie mobili',natural:'Mi ricordi cosa avevamo deciso sulle medie mobili e sullo studio?'},
+           {id:'pulse',ns:'memory_daily',col:'memory-daily',doc:'plans.md',control:'priorities',natural:'owner priorities interests preferences activities plans recent work unresolved issues recurring friction follow up commitments'}
+          ]
+          try {
+            await backend.refresh(true)
+            const store = await getQMDStore(indexName,collections)
+            const status = await store.getStatus()
+            console.log('QMD_PROBE_INDEX_STATUS',JSON.stringify(status))
+            const paths = rows => rows.map(x=>String(x.filepath ?? x.path ?? ''))
+            const contains = (rows,doc) => paths(rows).some(x=>x.endsWith('/'+doc))
+            let reproduced = 0
+            for (const c of cases) {
+              const direct = await store.searchLex(c.control,{collection:c.col,limit:10})
+              assert(contains(direct,c.doc),'SDK positive control '+c.id)
+              assert(paths(direct).every(x=>x.startsWith('qmd://'+c.col+'/')),'scope '+c.id)
+              const raw = buildLexicalSearchQuery(c.natural)
+              const sdkLong = await store.searchLex(raw,{collection:c.col,limit:10})
+              const wrapperLong = await runQMDStoreSearch({indexName,collections,mode:'search',query:raw,collectionNames:[c.col],limit:10})
+              const backendShort = await backend.query({query:c.control,namespaces:[c.ns],topK:6,retrievalMode:'lexical'})
+              const backendLong = await backend.query({query:c.natural,namespaces:[c.ns],topK:6,retrievalMode:'lexical'})
+              assert(contains(backendShort,c.doc),'Leon positive control '+c.id)
+              assert.deepEqual(paths(wrapperLong).sort(),paths(sdkLong).sort(),'wrapper/SDK parity '+c.id)
+              const absent = !contains(sdkLong,c.doc) && !contains(backendLong,c.doc)
+              if (absent) reproduced++
+              console.log('QMD_PROBE_CASE',JSON.stringify({id:c.id,query:c.natural,rewritten:raw,control:c.control,expected:c.doc,sdkShort:paths(direct),sdkLong:paths(sdkLong),wrapperLong:paths(wrapperLong),backendShort:paths(backendShort),backendLong:paths(backendLong),targetMissing:absent}))
+            }
+            const negative=await backend.query({query:'xylophone meteorite',namespaces:['memory_persistent'],topK:6,retrievalMode:'lexical'})
+            assert.equal(negative.length,0,'negative control')
+            console.log('QMD_PROBE_NEGATIVE_PASS')
+            console.log('QMD_PROBE_RESULT',JSON.stringify({reproduced,cases:cases.length,allPositiveControlsPassed:true,negativeControlPassed:true}))
+          } finally {
+            await closeQMDStore(indexName)
+          }
+          QMD_PROBE
+          node --import @oxc-node/core/register .qmd-lexical-probe.mjs
