@@ -45,7 +45,7 @@ These expectations guide agents. The MIT license governs copying, modification, 
 
 - For new or changed third-party downloads, package installers or runtime bootstrap, investigate maintained Chinese mirrors. Verify the exact version, platform and artifact, and record unsupported or unverified cases.
 - Select by the downloading host's current network country with a bounded, cached check and explicit owner override. Prefer a verified Chinese equivalent in China with a bounded fallback to the original. Language, timezone and saved home address alone do not establish network location.
-- Use the shared downloader for Leon transfers and supported native configuration for external installers. Preserve explicit sources and proxies, pins, TLS, trusted integrity checks, the repository dependency cooldown and required index upload timestamps. Preserve arbitrary URLs and the exact build regardless of mirror speed.
+- Use Leon’s shared downloader and installers’ supported native settings. Check updated binaries against upstream checksums. Honor explicit sources and proxies, arbitrary URLs, pins, TLS, trusted integrity checks, dependency cooldown and required index upload timestamps. Preserve exact builds regardless of mirror speed.
 
 ## Testing
 
@@ -111,6 +111,8 @@ These expectations guide agents. The MIT license governs copying, modification, 
 - Keep frequently sent instructions concise and easy to scan.
 
 ## Comments and documentation
+
+- Use direct language in everything you write. Add adjectives and qualifiers only when they convey a necessary distinction. Write “new setups” and “the archives” when “managed” or “planned” adds no information the reader needs.
 
 - When changing the root `README.md`, review `README.fr.md` and `README.zh-CN.md` and carry over applicable changes in the same commit.
 - Leon's user-facing messages use first person (“I”, “me”, “my”); preserve branding, technical identifiers and neutral descriptive/accessibility labels.
