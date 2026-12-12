@@ -1,0 +1,313 @@
+name: PDF context recovery research
+on:
+  push:
+    branches: [ci/pdf-context-recovery-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "59d863608f3647595f370edb1ce11bdb5c7c1c87"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src/core/memory-manager package.json pnpm-lock.yaml
+
+      - name: Characterize pagination continuity, schema retention and provider wire format
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+          LEON_PROFILE: pdf-context-recovery-probe
+        run: |
+          export LEON_HOME="$RUNNER_TEMP/pdf-recovery-home"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/pdf-recovery-cache"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/pdf-recovery-config"
+          test ! -e "$LEON_HOME"
+          cat > "$RUNNER_TEMP/pdf-duty-probe.txt" <<'PROBE'
+          
+            it.each(['complete','missing-then-corrected'])('research: PDF range continuity %s', async mode => {
+              const manifest=JSON.parse(fs.readFileSync('tools/file_system/file/tool.json','utf8'))
+              const definition=manifest.functions.readPdf
+              const name='file_system__file__readPdf',qualified='file_system.file.readPdf'
+              const guidance=definition.progressive_guidance
+              coreMocks.getFlattenedTools.mockReturnValue([{
+                toolkitId:'file_system',toolkitName:'File System',toolkitDescription:'Read documents.',
+                toolId:'file',toolName:'File',toolDescription:'Read files.',
+                toolProgressiveGuidance:'Preserve document coverage.'
+              }])
+              coreMocks.getToolFunctions.mockReturnValue({readPdf:definition})
+              const catalog=buildAgentToolCatalog(null,['file_system'],true,[qualified],['file_system.file'])
+              const offered=catalog.tools.find(t=>t.function.name===name)!
+              expect(offered.function.description).toContain(guidance)
+              expect(offered.function.parameters).toMatchObject({properties:{options:{properties:{
+                startPage:definition.parameters.properties.options.properties.startPage,
+                pageCount:definition.parameters.properties.options.properties.pageCount}}}})
+              const objective='Read the synthetic document sequentially, eight pages per call, through page 212.'
+              const transcript:AgentToolTranscriptMessage[]=[{role:'user',content:objective}]
+              const history=[]
+              const input=(startPage:number)=>({path:'/synthetic/book.pdf',options:{maxChars:26000,pageCount:8,startPage}})
+              for(let i=0;i<16;i++){
+                const n=77+i*8,id='prior-'+i,previous=input(n)
+                const observation=JSON.stringify({status:'success',data:{output:{result:{data:{
+                  path:previous.path,totalPages:382,startPage:n,nextPage:n+8,
+                  pages:[{page:n,text:'Synthetic page material. '.repeat(450)}]
+                }}}}})
+                transcript.push({role:'assistant',content:'',toolCalls:[toolCall(id,name,previous)]},
+                  {role:'tool',toolCallId:id,toolName:name,content:observation})
+                history.push({function:qualified,toolCallId:id,status:'success' as const,observation,requestedToolInput:JSON.stringify(previous)})
+              }
+              expect(JSON.parse(history.at(-1)!.requestedToolInput).options.startPage).toBe(197)
+              vi.spyOn(CONFIG_STATE.getModelState(),'getAgentProvider').mockReturnValue(LLMProviders.LlamaCPP)
+              vi.spyOn(CONFIG_STATE.getModelState(),'getAgentTarget').mockReturnValue({
+                provider:LLMProviders.LlamaCPP,model:'Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf'
+              })
+              coreMocks.getAgentNativeModelCapabilities.mockResolvedValue({contextWindowTokens:131072})
+              const duty=new ReActLLMDuty({input:objective})
+              Object.assign(duty,{writeAgentPromptLog:vi.fn(),continuationSummaryFailed:true,lastDispatchedInputTokens:120000})
+              const progress:string[]=[]
+              const dispatched:Array<{startPage:number,pageCount:number,input:unknown}>=[]
+              const modelRequests:Array<Record<string,unknown>>=[]
+              let calls=0,modelReplies=0
+              const result=await runAgentLoop({
+                transcript,catalog,initialExecutionHistory:history,maxIterations:12,
+                loadAgentSkill:async()=>null,onProgressMessage:async message=>{progress.push(message)},
+                callModel:async(messages,tools,options,state)=>{
+                  calls++
+                  if(calls===1)throw new AgentModelProviderError('Synthetic context rejection.',true)
+                  const checkpoint={originalInput:objective,trackedSteps:state.trackedSteps,
+                    executionHistory:state.executionHistory,loadedToolkitIds:catalog.loadedToolkitIds,
+                    loadedToolNames:catalog.loadedToolNames,loadedFunctionNames:[qualified],activeSkillId:null}
+                  appendAgentRuntimeContext(messages,{tool_guidance:Object.fromEntries(catalog.loadedProgressiveGuidance)})
+                  coreMocks.prompt.mockImplementationOnce(async (prepared,params)=>{
+                    const schema=params.tools?.find((t:OpenAITool)=>t.function.name===name)
+                    const serialized=JSON.stringify(prepared)
+                    const replyIndex=modelReplies++
+                    const raw=mode==='missing-then-corrected'&&replyIndex<2
+                      ? {path:'/synthetic/book.pdf',options:{maxChars:26000,ocr:false}}
+                      : input(205)
+                    modelRequests.push({replyIndex,phase:params.promptCachePhase,
+                      schemaOffered:Boolean(schema),schemaHasPagination:Boolean(schema?.function.parameters?.properties?.options?.properties?.startPage),
+                      functionGuidance: schema?.function.description?.includes(guidance)??false,
+                      previousInputVisible:serialized.includes('startPage')&&serialized.includes('197'),
+                      nextPageVisible:serialized.includes('205'),raw})
+                    const done=dispatched.some(x=>x.startPage===205)
+                    return done?{output:'Synthetic document range completed.',usedInputTokens:100,usedOutputTokens:10}
+                      :{output:'',toolCalls:[toolCall('new-'+replyIndex,name,{
+                        ...raw,[AGENT_TOOL_CALL_TITLE_ARGUMENT_NAME]:'Book 2 pages 205-212'
+                      })],usedInputTokens:100,usedOutputTokens:20}
+                  })
+                  return duty['callAgentModel'](messages,'Follow the owner request.',tools,options,checkpoint,catalog.functionsByToolName)
+                },
+                executeFunction:async(entry,raw)=>{
+                  // Synthetic page reader: reproduce only the documented default behavior,
+                  // not PDF parsing, GPU inference or private document content.
+                  const parsed=JSON.parse(raw),options=parsed.options??{}
+                  const startPage=options.startPage??1,pageCount=options.pageCount??1
+                  dispatched.push({startPage,pageCount,input:parsed})
+                  return {execution:{function:entry.qualifiedName,status:'success',
+                    observation:JSON.stringify({status:'success',data:{output:{result:{data:{
+                      startPage,pageCount,nextPage:startPage+pageCount
+                    }}}}}),requestedToolInput:raw}}
+                }
+              })
+              console.log('PDF_RECOVERY_RESULT',JSON.stringify({mode,calls,modelRequests,dispatched,
+                recoveryNotice:progress.some(x=>x.includes('saved context needs to be reduced')),
+                duplicateBlocked:result.transcript.some(m=>m.role==='tool'&&m.content.includes('Duplicate call blocked')),
+                resultIntent:result.intent}))
+              expect(progress.some(x=>x.includes('saved context needs to be reduced'))).toBe(true)
+              expect(dispatched.at(-1)).toMatchObject({startPage:205,pageCount:8,input:input(205)})
+              if(mode==='complete')expect(dispatched.map(x=>x.startPage)).toEqual([205])
+              else{
+                expect(dispatched.map(x=>x.startPage)).toEqual([1,205])
+                expect(result.transcript.some(m=>m.role==='tool'&&m.content.includes('Duplicate call blocked'))).toBe(true)
+              }
+            })
+          
+            it('research: PDF checkpoint and schema after complete settled-history reduction',async()=>{
+              const {buildAgentContinuationTranscript}=await import('@/core/llm-manager/llm-duties/react-llm-duty/agent-loop-continuation')
+              const manifest=JSON.parse(fs.readFileSync('tools/file_system/file/tool.json','utf8'))
+              const definition=manifest.functions.readPdf
+              const name='file_system__file__readPdf',qualified='file_system.file.readPdf'
+              const objective='Read the synthetic document in successive page ranges.'
+              const transcript:AgentToolTranscriptMessage[]=[{role:'user',content:objective}]
+              const history=[]
+              const tools:OpenAITool[]=[
+                {type:'function',function:{name:AGENT_TOOLKIT_LOADER_NAME,parameters:{type:'object'}}},
+                {type:'function',function:{name,description:definition.progressive_guidance,parameters:definition.parameters}}
+              ]
+              for(let i=0;i<16;i++){
+                const n=77+i*8,id='old-'+i
+                const requestedToolInput=JSON.stringify({path:'/synthetic/book.pdf',options:{startPage:n,pageCount:8,maxChars:26000}})
+                const observation=JSON.stringify({status:'success',data:{output:{result:{data:{
+                  nextPage:n+8,text:'Synthetic material. '.repeat(900)
+                }}}}})
+                transcript.push({role:'assistant',content:'',toolCalls:[{id,type:'function',function:{name,arguments:requestedToolInput}}]},
+                  {role:'tool',toolCallId:id,toolName:name,content:observation})
+                history.push({function:qualified,toolCallId:id,status:'success' as const,observation,requestedToolInput})
+              }
+              const before=prepareAgentModelContext({transcript,systemPrompt:'Continue.',tools,compactionTriggerTokens:1})
+              const reduced=await buildAgentContinuationTranscript(transcript,async()=>null,{
+                originalInput:objective,executionHistory:history,trackedSteps:[],loadedToolkitIds:new Set(['file_system']),
+                loadedToolNames:new Set(['file_system.file']),loadedFunctionNames:[qualified],activeSkillId:null
+              },true,0)
+              const after=prepareAgentModelContext({transcript:reduced,systemPrompt:'Continue.',tools,compactionTriggerTokens:1})
+              const small=prepareAgentModelContext({transcript:reduced,systemPrompt:'Continue.',tools,compactionTriggerTokens:1e9})
+              const result={beforeHasSchema:before.tools.some(t=>t.function.name===name),
+                afterPressureHasSchema:after.tools.some(t=>t.function.name===name),
+                afterFitsHasSchema:small.tools.some(t=>t.function.name===name),
+                loadedFunctionRetained:JSON.stringify(reduced).includes(qualified),
+                lastInputRetained:JSON.stringify(reduced).includes('197'),
+                remainingToolCalls:reduced.filter(m=>m.role==='assistant'&&m.toolCalls?.length).length,
+                originalSchemaUnchanged:tools[1]!.function.parameters===definition.parameters}
+              console.log('PDF_SCHEMA_PRESSURE_RESULT',JSON.stringify(result))
+              expect(result.beforeHasSchema).toBe(true)
+              expect(result.afterFitsHasSchema).toBe(true)
+              expect(result.loadedFunctionRetained).toBe(true)
+              expect(result.lastInputRetained).toBe(true)
+              expect(result.remainingToolCalls).toBe(0)
+              expect(result.originalSchemaUnchanged).toBe(true)
+            })
+          PROBE
+          cat > "$RUNNER_TEMP/pdf-provider-probe.txt" <<'PROBE'
+          
+            it.each([AgentPromptPhase.Acting,AgentPromptPhase.Recovery])('research: PDF provider wire format %s',async phase=>{
+              const fs=await import('node:fs')
+              const manifest=JSON.parse(fs.readFileSync('tools/file_system/file/tool.json','utf8'))
+              const definition=manifest.functions.readPdf
+              const name='file_system__file__readPdf'
+              const tool={type:'function' as const,function:{name,description:definition.progressive_guidance,
+                parameters:definition.parameters}}
+              const model=path.resolve('Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf')
+              const log=vi.spyOn(LlamaCPPLLMProvider as unknown as {writeServerLogLine(line:string):void},
+                'writeServerLogLine').mockImplementation(()=>undefined)
+              const get=vi.spyOn(axios,'get').mockImplementation(async url=>({data:String(url).endsWith('/props')
+                ?{model_path:model,default_generation_settings:{n_ctx:131072}}:{data:[{id:model}]}}))
+              const post=vi.spyOn(axios,'post').mockResolvedValue({data:{input_tokens:100}})
+              const provider=new LlamaCPPLLMProvider({...TARGET,provider:LLMProviders.LlamaCPP,model})
+              const raw={path:'/synthetic/book.pdf',options:{maxChars:26000,pageCount:8,startPage:205}}
+              const seen:Array<Record<string,unknown>>=[]
+              const fetch=vi.fn().mockImplementation(async (_url,init)=>{
+                const body=JSON.parse(init.body)
+                const wireName=body.tools[0].function.name
+                const dispatcher=wireName==='execute_loaded_function'
+                const supplied=dispatcher?{name,arguments:raw}:raw
+                const reply=structuredClone(CHAT_RESPONSE)
+                reply.choices[0]!.message.tool_calls=[{id:'next',type:'function',function:{
+                  name:wireName,arguments:JSON.stringify(supplied)}}]
+                seen.push({wireName,dispatcher,schemaHasPagination:JSON.stringify(body.tools).includes('startPage'),
+                  declarationHasPagination:JSON.stringify(body.messages).includes('startPage'),
+                  wireContainsGuidance:JSON.stringify([body.tools,body.messages]).includes('Batch page ranges'),
+                  supplied})
+                return Response.json(reply)
+              })
+              vi.stubGlobal('fetch',fetch)
+              try{
+                const history:Exclude<PromptOrChatHistory,string>=[
+                  {role:'user',content:'Read the synthetic document.'},
+                  {role:'assistant',content:'',toolCalls:[{id:'prev',type:'function',function:{
+                    name,arguments:JSON.stringify({path:raw.path,options:{startPage:197,pageCount:8,maxChars:26000}})}}]},
+                  {role:'tool',toolCallId:'prev',toolName:name,content:'Previous range complete. Next page 205.'}
+                ]
+                const response=await provider.runChatCompletion(history,{
+                  ...createCompletionParams(null),tools:[tool],toolChoice:'auto',promptCachePhase:phase,shouldStream:false
+                })
+                const decoded=response.data.choices[0].message.tool_calls[0]
+                console.log('PDF_PROVIDER_WIRE_RESULT',JSON.stringify({phase,seen,decoded}))
+                expect(seen).toHaveLength(1)
+                expect(seen[0]?.wireName).toBe(phase===AgentPromptPhase.Recovery?name:'execute_loaded_function')
+                expect(decoded.function.name).toBe(name)
+                expect(JSON.parse(decoded.function.arguments)).toEqual(raw)
+                expect(seen[0]?.wireContainsGuidance).toBe(true)
+              }finally{provider.dispose();get.mockRestore();post.mockRestore();log.mockRestore()}
+            })
+          PROBE
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          for name, anchor, probe in [
+            ('test/agent/unit/react-llm-duty.spec.ts', "describe('model response status', () => {\n", 'pdf-duty-probe.txt'),
+            ('test/agent/unit/ai-sdk-remote-llm-provider.spec.ts', "describe('AISDKRemoteLLMProvider', () => {\n", 'pdf-provider-probe.txt')
+          ]:
+            p=Path(name)
+            s=p.read_text()
+            assert s.count(anchor)==1
+            p.write_text(s.replace(anchor,anchor+Path(os.environ['RUNNER_TEMP'],probe).read_text()+'\n',1))
+          PY
+          pnpm exec vitest run --config vitest.config.ts test/agent/unit/react-llm-duty.spec.ts test/agent/unit/ai-sdk-remote-llm-provider.spec.ts -t 'research: PDF|separates a generated title from executable tool arguments|preserves local tool history while the callable catalog changes|preserves native-admitted evidence during output recovery'
+          git diff --exit-code HEAD -- server/src tools/file_system package.json pnpm-lock.yaml
