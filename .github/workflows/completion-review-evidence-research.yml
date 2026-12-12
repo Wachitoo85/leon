@@ -1,0 +1,177 @@
+name: Completion review evidence research
+on:
+  push:
+    branches: [ci/completion-review-evidence-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "59d863608f3647595f370edb1ce11bdb5c7c1c87"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
+
+      - name: Characterize review evidence selection
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+        run: |
+          cat > "$RUNNER_TEMP/review-probe.txt" <<'PROBE'
+          
+            it.each(['full', 'projected', 'history-only'])('research: review evidence fidelity %s', async mode => {
+              const { projectSettledAgentEvidence } = await import('@/core/llm-manager/llm-duties/react-llm-duty/agent-context-budget')
+              const proof = 'SYNTHETIC_PROOF_7b39ac: signed receipt confirms release 42'
+              const handle = 'synthetic-retained-receipt-42'
+              const full = JSON.stringify({
+                status: 'success', output_log_path: '/synthetic/receipt.log',
+                execution: { id: handle, state: 'completed' },
+                data: { before: 'a'.repeat(3200), receipt: proof, after: 'b'.repeat(3200) }
+              })
+              expect(full.length).toBeGreaterThan(4096)
+              expect(full.length).toBeLessThan(TOOL_RESULT_INLINE_MAX_CHARS / 4)
+              const request = toolCall('receipt', CALLABLE_TOOL_NAME, { query: 'signed receipt' })
+              const followup = toolCall('followup', CALLABLE_TOOL_NAME, { query: 'other metadata' })
+              const metadata = JSON.stringify({status:'success',data:{metadata:'Synthetic unrelated metadata'}})
+              const transcript: AgentToolTranscriptMessage[] = [
+                {role:'user',content:'Read the signed receipt and report the verified release.'},
+                {role:'assistant',content:'',toolCalls:[request]},
+                {role:'tool',toolCallId:request.id,toolName:request.function.name,content:full},
+                {role:'assistant',content:'',toolCalls:[followup]},
+                {role:'tool',toolCallId:followup.id,toolName:followup.function.name,content:metadata}
+              ]
+              const original = structuredClone(transcript)
+              const projected = projectSettledAgentEvidence(transcript,true)
+              const projectedReceipt = projected.find(m=>m.role==='tool'&&m.toolCallId==='receipt')
+              expect(projectedReceipt?.content).not.toContain(proof)
+              expect(projectedReceipt?.content).toContain(handle)
+              expect(transcript).toEqual(original)
+              const history = [
+                {function:callable.qualifiedName,toolCallId:'receipt',status:'success' as const,observation:full,requestedToolInput:request.function.arguments},
+                {function:callable.qualifiedName,toolCallId:'followup',status:'success' as const,observation:metadata,requestedToolInput:followup.function.arguments}
+              ]
+              const input = mode==='full' ? transcript : mode==='projected' ? projected : [transcript[0]!]
+              const executeFunction = vi.fn()
+              let reviewCount=0
+              const result = await runLongAgentTurn({
+                transcript:structuredClone(input),catalog:createCatalog(),
+                initialExecutionHistory:history,executeFunction,loadAgentSkill:async()=>null,
+                callModel:async(messages,tools,options)=>{
+                  if(!options.isCompletionReview) return {textContent:'The signed receipt confirms release 42.'}
+                  reviewCount++
+                  const payload = JSON.parse(messages.at(-2)!.content)
+                  const entries=payload.tool_evidence as Array<Record<string,unknown>>
+                  const evidence=entries.filter(e=>e.id==='receipt')
+                  expect(evidence).toHaveLength(1)
+                  const visible=String(evidence[0]!.observation??'')
+                  expect(evidence[0]!.execution_id).toBe(handle)
+                  expect(JSON.stringify(entries).length).toBeLessThanOrEqual(TOOL_RESULT_INLINE_MAX_CHARS)
+                  expect(tools).toEqual([])
+                  if(mode==='projected') expect(visible).not.toContain(proof)
+                  else expect(visible).toContain(proof)
+                  console.log('REVIEW_EVIDENCE_RESULT',JSON.stringify({
+                    mode,originalObservationChars:full.length,
+                    reviewObservationChars:visible.length,
+                    proofPresent:visible.includes(proof),executionHandlePresent:true,
+                    evidenceEntries:entries.length,reviewCallableTools:tools.length,
+                    omittedEvidenceCount:payload.omitted_tool_evidence_count??0,
+                    historyHasProof:history[0]!.observation.includes(proof)
+                  }))
+                  // A fixed response isolates evidence delivery, not model judgement.
+                  return {textContent:JSON.stringify({status:'complete',reason:'Synthetic characterization verdict.'})}
+                }
+              })
+              expect(reviewCount).toBe(1)
+              expect(executeFunction).not.toHaveBeenCalled()
+              expect(result.executionHistory.find(e=>e.toolCallId==='receipt')?.observation).toBe(full)
+              expect(result.answer).toBe('The signed receipt confirms release 42.')
+            })
+          PROBE
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path('test/agent/unit/react-llm-duty.spec.ts')
+          text = p.read_text()
+          anchor = "describe('continuous agent loop', () => {\n"
+          assert text.count(anchor) == 1
+          p.write_text(text.replace(anchor, anchor + Path(os.environ['RUNNER_TEMP'], 'review-probe.txt').read_text() + '\n', 1))
+          PY
+          pnpm exec vitest run --config vitest.config.ts test/agent/unit/react-llm-duty.spec.ts -t 'research: review evidence fidelity|keeps recovered proof visible during completion review|recovers a .* completion review without repeating completed tools|bounds completion review recovery'
+          git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
