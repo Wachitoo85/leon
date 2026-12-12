@@ -1,0 +1,207 @@
+name: Local prefill watchdog research
+on:
+  push:
+    branches: [ci/local-prefill-watchdog-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "59d863608f3647595f370edb1ce11bdb5c7c1c87"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
+
+      - name: Characterize native progress and attempt watchdog
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+          LEON_PROFILE: local-prefill-probe
+        run: |
+          export LEON_HOME="$RUNNER_TEMP/local-prefill-probe"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/local-prefill-cache"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/local-prefill-config"
+          test ! -e "$LEON_HOME"
+          cat > "$RUNNER_TEMP/local-prefill-probe.txt" <<'PROBE'
+          
+            it.each(['advancing', 'stalled', 'short-success'])('research: local prefill watchdog %s', async mode => {
+              const { PassThrough } = await import('node:stream')
+              const { createLlamaCPPPromptProgress } = await import('@/core/llm-manager/llm-providers/llamacpp/llamacpp-progress')
+              const { runWithTurnTiming, TurnPhase } = await import('@/core/turn-lifecycle/observability/timing')
+              vi.useFakeTimers()
+              const stream = new PassThrough()
+              const manager = new LLMProvider()
+              const previousProvider = celerisTarget.provider
+              const instance = new LlamaCPPLLMProvider({
+                ...celerisTarget, provider: LLMProviders.LlamaCPP, model: 'fixture.gguf', isLocal: true
+              })
+              let request: CompletionParams | undefined
+              let abortedAt: number | undefined
+              const samples: number[] = []
+              const onActivity = vi.fn()
+              const onAttempt = vi.fn()
+              const events = vi.fn()
+              try {
+                celerisTarget.provider = LLMProviders.LlamaCPP
+                const state = manager as unknown as LLMProviderTestState
+                const started = Date.now()
+                state.agentLLMProvider = {
+                  modelName: 'fixture.gguf',
+                  runChatCompletion: vi.fn(async (_prompt, options: CompletionParams) => {
+                    request = options
+                    const progress = createLlamaCPPPromptProgress()
+                    expect(progress).toBeDefined()
+                    options.signal!.addEventListener('abort', () => {
+                      abortedAt = Date.now() - started
+                      stream.destroy(new Error('Synthetic stream aborted by request watchdog'))
+                    }, {once: true})
+                    const parser = instance as unknown as {
+                      consumeStreamingResponse(stream: Readable, params: CompletionParams,
+                        observe?: (chunk: Record<string, unknown>) => void): Promise<Record<string, unknown>>
+                    }
+                    try {
+                      const data = await parser.consumeStreamingResponse(stream, options, chunk => {
+                        const native = chunk['prompt_progress'] as {processed: number} | undefined
+                        if(native) samples.push(native.processed)
+                        progress!.observe(chunk)
+                      })
+                      progress!.finish('completed')
+                      return {data}
+                    } catch(error) {
+                      progress!.finish('failed')
+                      throw error
+                    }
+                  })
+                }
+                state.agentLLMProviderTargetLabel = celerisTarget.label
+                const pending = runWithTurnTiming('synthetic-prefill', null, () =>
+                  manager.prompt('Synthetic prompt', {
+                    dutyType: LLMDuties.ReAct, systemPrompt: '', shouldStream: true,
+                    timeout: 5000, maxRetries: 0, remoteProviderErrorRetries: 0,
+                    onAttempt, onStreamEvent: events
+                  }), {onActivity})
+                await vi.advanceTimersByTimeAsync(0)
+                expect(request).toBeDefined()
+                const send = (processed: number) => stream.write('data: '+JSON.stringify({
+                  choices: [], prompt_progress: {total:100,cache:0,processed,time_ms:Date.now()-started}
+                })+'\n\n')
+                for (let second=1; second<=4; second++){
+                  await vi.advanceTimersByTimeAsync(1000)
+                  send(mode==='stalled'?15:second*20)
+                  await vi.advanceTimersByTimeAsync(0)
+                  expect(request!.signal?.aborted).toBe(false)
+                }
+                if(mode==='short-success'){
+                  stream.end('data: '+JSON.stringify({choices:[{delta:{content:'Done'},finish_reason:'stop'}],
+                    usage:{prompt_tokens:100,completion_tokens:1}})+'\n\n')
+                }
+                await vi.advanceTimersByTimeAsync(7000)
+                const result=await pending
+                const visible=onActivity.mock.calls.map(([a])=>a).filter(a=>a.goal===TurnPhase.PromptProcessing && a.outcome==='started').map(a=>a.percentage)
+                expect(samples).toEqual(mode==='stalled'?[15,15,15,15]:[20,40,60,80])
+                expect(visible).toEqual(mode==='stalled'?[15]:[20,40,60,80])
+                if(mode==='short-success'){
+                  expect(result?.output).toBe('Done')
+                  expect(abortedAt).toBeUndefined()
+                }else{
+                  expect(result).toBeNull()
+                  expect(abortedAt).toBe(5000)
+                }
+                console.log('LOCAL_PREFILL_RESULT',JSON.stringify({mode,samples,visible,abortedAt:abortedAt??null,
+                  output:result?.output??null,attempts:onAttempt.mock.calls.map(([a])=>({outcome:a.outcome,elapsedMs:a.elapsedMs,provider:a.provider}))}))
+              }finally{
+                stream.destroy()
+                instance.dispose()
+                celerisTarget.provider=previousProvider
+                vi.useRealTimers()
+              }
+            })
+          PROBE
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path('test/agent/unit/llm-provider.spec.ts')
+          text = p.read_text()
+          anchor = "describe('LLMProvider', () => {\n"
+          assert text.count(anchor) == 1
+          p.write_text(text.replace(anchor, anchor + Path(os.environ['RUNNER_TEMP'], 'local-prefill-probe.txt').read_text() + '\n', 1))
+          PY
+          pnpm exec vitest run --config vitest.config.ts test/agent/unit/llm-provider.spec.ts -t 'research: local prefill watchdog|starts the inference timeout only after acquiring a local slot|reports cache usage and prefill on direct llama.cpp streams|keeps provider progress separate from transport activity'
+          git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
