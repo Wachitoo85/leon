@@ -1,0 +1,190 @@
+name: Memory write contention research
+on:
+  push:
+    branches: [ci/memory-write-contention-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "59d863608f3647595f370edb1ce11bdb5c7c1c87"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src tools/structured_knowledge/memory package.json pnpm-lock.yaml
+
+      - name: Native memory repository transaction characterization
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+          LEON_PROFILE: memory-contention-probe
+        run: |
+          export LEON_HOME="$RUNNER_TEMP/memory-contention-probe"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/memory-contention-cache"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/memory-contention-config"
+          test ! -e "$LEON_HOME"
+          cat > .memory-contention-probe.mjs <<'PROBE'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs/promises'
+          import path from 'node:path'
+          import {createHash} from 'node:crypto'
+          import SQLite from 'better-sqlite3'
+          import MemoryRepository from './server/src/core/memory-manager/memory-repository.ts'
+          const root=process.env.LEON_HOME
+          assert(root)
+          await fs.mkdir(root,{recursive:true})
+          const persist=(repo,id,content,previous)=>repo.upsertMemoryItem({
+            scope:'persistent',kind:'note',sourceType:'explicit_user',
+            content,sourceRef:'fixture:'+id,...(previous?{supersedesItemId:previous}:{})
+          },createHash('sha256').update('persistent|note|'+content.toLowerCase()).digest('hex'),Date.now(),()=>id)
+          async function scenario(mode){
+            const filename=path.join(root,mode+'.sqlite')
+            const a=new MemoryRepository(), b=new MemoryRepository()
+            await a.load(filename)
+            await b.load(filename)
+            const verify=new SQLite(filename,{readonly:true,fileMustExist:true})
+            const get=()=>verify.prepare("SELECT id,content_md,supersedes_item_id FROM active_memory_items ORDER BY id").all()
+            try {
+              assert.equal(verify.pragma('journal_mode',{simple:true}),'wal')
+              const A=persist(a,'old-a','Synthetic original A')
+              const B=persist(b,'old-b','Synthetic original B')
+              let interleaved=false
+              const original=a.getActiveMemoryItem.bind(a)
+              if(mode==='interleaved'){
+                // Test-only scheduling hook after the actual SELECT. No fake SQL results.
+                // Connection B commits a correction to an unrelated record before A writes.
+                a.getActiveMemoryItem=(id)=>{
+                  const record=original(id)
+                  if(id===A.id&&!interleaved){
+                    assert(a.db.inTransaction)
+                    assert(record)
+                    interleaved=true
+                    persist(b,'new-b','Synthetic corrected B',B.id)
+                  }
+                  return record
+                }
+              }else{
+                persist(b,'new-b','Synthetic corrected B',B.id)
+              }
+              let failure=null
+              const start=performance.now()
+              try{
+                persist(a,'new-a','Synthetic corrected A',A.id)
+              }catch(error){
+                failure={code:error.code??null,message:error.message}
+              }
+              const elapsedMs=Math.round(performance.now()-start)
+              const active=get()
+              const physical=verify.prepare("SELECT id,supersedes_item_id FROM memory_items ORDER BY id").all()
+              assert(!a.db.inTransaction)
+              assert.equal(active.length,2)
+              assert(active.some(r=>r.id==='new-b'&&r.supersedes_item_id==='old-b'))
+              assert(!active.some(r=>r.id==='old-b'))
+              assert.equal(verify.pragma('integrity_check',{simple:true}),'ok')
+              if(mode==='sequential'){
+                assert.equal(failure,null)
+                assert(active.some(r=>r.id==='new-a'&&r.supersedes_item_id==='old-a'))
+                assert.equal(physical.length,4)
+              }else{
+                assert(interleaved)
+                // Both a successful resolution and a BUSY failure are observable outcomes.
+                // Do not turn an unexpected exception into a successful characterization.
+                if(failure){
+                  assert.match(String(failure.code),/^SQLITE_BUSY(?:_SNAPSHOT)?$/)
+                  assert(active.some(r=>r.id==='old-a'))
+                  assert(!physical.some(r=>r.id==='new-a'))
+                  assert.equal(physical.length,3)
+                }else{
+                  assert(active.some(r=>r.id==='new-a'))
+                  assert.equal(physical.length,4)
+                }
+              }
+              console.log('MEMORY_CONTENTION_RESULT',JSON.stringify({mode,interleaved,failure,elapsedMs,active,physicalCount:physical.length,integrity:'ok',busyTimeoutMs:a.db.pragma('busy_timeout',{simple:true})}))
+            }finally{
+              verify.close()
+              a.db.close()
+              b.db.close()
+            }
+          }
+          await scenario('sequential')
+          await scenario('interleaved')
+          console.log('MEMORY_CONTENTION_COMPLETE')
+          PROBE
+          node --import @oxc-node/core/register .memory-contention-probe.mjs
+          git diff --exit-code HEAD -- server/src tools/structured_knowledge/memory package.json pnpm-lock.yaml
