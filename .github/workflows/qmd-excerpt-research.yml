@@ -1,0 +1,161 @@
+name: QMD excerpt research
+on:
+  push:
+    branches: [ci/qmd-excerpt-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "59d863608f3647595f370edb1ce11bdb5c7c1c87"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src/core/memory-manager package.json pnpm-lock.yaml
+
+      - name: Existing upstream multilingual lexical regression
+        env:
+          LEON_NODE_ENV: testing
+        run: pnpm exec vitest run --config vitest.config.ts test/core/integration/memory-lexical-recall.spec.ts
+      - name: Native excerpt fidelity and controlled support-token comparison
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+          LEON_PROFILE: qmd-excerpt-probe
+        run: |
+          export LEON_HOME="$RUNNER_TEMP/qmd-excerpt-home"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/qmd-excerpt-cache"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/qmd-excerpt-config"
+          test ! -e "$LEON_HOME"
+          cat > .qmd-excerpt-probe.mjs <<'PROBE'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs/promises'
+          import path from 'node:path'
+          import SQLite from 'better-sqlite3'
+          import { setTimeout as delay } from 'node:timers/promises'
+          import MemoryManager from './server/src/core/memory-manager/memory-manager.ts'
+          import { getProfilePaths } from './server/src/core/profile-runtime/profile-paths.ts'
+          import { closeQMDStore } from './server/src/core/memory-manager/qmd/qmd-store.ts'
+          import {buildFocusedHitContent,buildQueryTokenSet,buildAdaptiveQueryTokenSet,buildFinalSupportTokens} from './server/src/core/memory-manager/qmd/qmd-retrieval.ts'
+          const profile=getProfilePaths()
+          const relative=path.relative(process.env.LEON_HOME,profile.root)
+          assert(relative && !relative.startsWith('..') && !path.isAbsolute(relative))
+          const now=Date.now(),day=new Date(now).toISOString().slice(0,10)
+          const manager=new MemoryManager()
+          const num=n=>String(n).padStart(3,'0')
+          let db
+          try{
+            await manager.load()
+            for(let n=1;n<=10;n++){
+              await manager.observeTurn({userMessage:'Short owner '+num(n)+(n===1?' amber compass':n===10?' saffron orbit':''),
+                assistantMessage:'Short assistant '+num(n)+(n===10?' violet beacon':''),sentAt:now+n,route:'agent'})
+              await delay(3)
+            }
+            db=new SQLite(path.join(profile.memory,'index.sqlite'),{readonly:true,fileMustExist:true})
+            const summary=db.prepare("SELECT id,content_md FROM active_memory_items WHERE scope='daily' AND kind='summary' AND day_key=?").get(day)
+            assert(summary?.content_md.includes('amber compass'))
+            assert(!summary.content_md.includes('saffron orbit'))
+            const mirror=await fs.readFile(path.join(profile.memory,'daily',day+'.md'),'utf8')
+            assert.equal(mirror.trim(),summary.content_md.trim())
+            const recall=async query=>(await manager.recall({query,namespaces:['memory_daily'],scopes:['daily'],kinds:['summary'],dayKeys:[day],retrievalMode:'lexical',topK:6,tokenBudget:1200,skipContextSync:true})).hits
+            const hits=await recall('amber compass')
+            const hit=hits.find(h=>h.itemId===summary.id)
+            assert(hit,'authoritative summary retrieval control')
+            assert.equal((await recall('zephyrlantern myrrharchive')).length,0)
+            const collections={memory_daily:{name:'memory-daily',dir:path.join(profile.memory,'daily')}}
+            const record={id:summary.id,namespace:'memory_daily',path:'qmd://memory-daily/'+day+'.md',title:'Daily summary',content:summary.content_md,score:1,authoritative:true}
+            const query=buildQueryTokenSet('amber compass')
+            const ranked=[{hit:record,rankingScore:1,overlapCount:2}]
+            const adaptive=buildAdaptiveQueryTokenSet(query,[record],collections,96000)
+            // These expansion terms were recorded in the original Dec 12 native log.
+            // They are test inputs, not an assertion about exact internal state of this run.
+            const expansion=['summary','daily','owner','short','captures','conversation','updated','assistant']
+            const computed=buildFinalSupportTokens(adaptive,ranked,collections,96000,expansion)
+            const direct=buildFocusedHitContent(record,adaptive,computed,collections)
+            const noSupport=buildFocusedHitContent(record,query,[],collections)
+            assert(noSupport.includes('amber compass'),'exact-query-only control')
+            console.log('QMD_EXCERPT_RESULT',JSON.stringify({itemIdMatches:true,originalChars:summary.content_md.length,originalContainsFact:true,
+              endToEndContainsFact:hit.content.includes('amber compass'),endToEndExcerpt:hit.content,
+              queryTokens:[...query],adaptiveTokens:[...adaptive],supportTokens:computed,
+              withSupportContainsFact:direct.includes('amber compass'),withSupportExcerpt:direct,
+              withoutSupportContainsFact:true,withoutSupportExcerpt:noSupport}))
+          }finally{db?.close();await closeQMDStore('leon-memory-'+profile.name)}
+          PROBE
+          node --import @oxc-node/core/register .qmd-excerpt-probe.mjs
+          git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
