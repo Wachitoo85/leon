@@ -1,0 +1,167 @@
+name: Pulse planner output research
+on:
+  push:
+    branches: [ci/pulse-planner-output-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "59d863608f3647595f370edb1ce11bdb5c7c1c87"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src/core/memory-manager package.json pnpm-lock.yaml
+
+      - name: Characterize runtime behavior with deterministic model response
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+          LEON_PROFILE: diagnostic-probe
+        run: |
+          export LEON_HOME="$RUNNER_TEMP/diagnostic-probe-home"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/diagnostic-probe-cache"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/diagnostic-probe-config"
+          test ! -e "$LEON_HOME"
+          cat > test/core/unit/pulse-planner-research.spec.ts <<'PROBE'
+          import { describe, expect, it, vi } from 'vitest'
+          
+          const state = vi.hoisted(() => ({prompt:vi.fn()}))
+          vi.mock('@/core',()=>({LLM_PROVIDER:{prompt:state.prompt}}))
+          vi.mock('@/core/session-manager',()=>({CONVERSATION_SESSION_MANAGER:{getSession:()=>null}}))
+          vi.mock('@/core/session-manager/conversation-repository',()=>({CONVERSATION_REPOSITORY:{}}))
+          vi.mock('@/core/session-manager/web-session-runtime',()=>({WEB_SESSION_RUNTIME:{}}))
+          
+          import PulseManager from '@/core/pulse-manager/pulse-manager'
+          import { PulseFailureCode } from '@/core/telemetry/report-contract'
+          
+          describe('Pulse planner decision characterization',()=>{
+            it.each(['quiet','valid','wrong-types','missing','malformed'])('research: planner output %s',async mode=>{
+              state.prompt.mockReset()
+              const lead={intent_key:'synthetic_check',target_scope:'synthetic_project',
+                summary:'Check published project schedule.',why:'A new schedule could help the owner.',
+                turn_prompt:'Check the public schedule.',confidence:0.8,sources:['context'],session_id:null}
+              let output:string
+              if(mode==='quiet') output=JSON.stringify({items:[],why:'No new evidence.'})
+              else if(mode==='wrong-types') output=JSON.stringify({items:[{...lead,
+                summary:{text:'Check published project schedule.'},why:['A new schedule could help the owner.'],
+                turn_prompt:{question:'Check the public schedule.'}}]})
+              else if(mode==='missing') output=JSON.stringify({items:[{...lead,turn_prompt:null}]})
+              else if(mode==='malformed') output='{"items":['
+              else output=JSON.stringify({items:[lead]})
+              state.prompt.mockResolvedValueOnce({output,usedInputTokens:100,usedOutputTokens:20,finishReason:'stop'})
+              // Run the actual planner and normalization methods without starting a timer,
+              // creating a Pulse repository or executing any proposed research.
+              const planner=Object.create(PulseManager.prototype) as {
+                findResearchLead(evidence:Record<string,string>,log:(event:unknown)=>void):Promise<Record<string,unknown>|null>
+              }
+              const log=vi.fn()
+              let matter:Record<string,unknown>|null=null
+              let failure:string|null=null
+              try{
+                matter=await planner.findResearchLead({
+                  selfModelSnapshot:'',contextManifest:'Synthetic project schedule',
+                  memoryPack:'',recentConversationSection:'',sourceSessionsSection:'',
+                  changedContextSection:'',activeMattersSection:'',suppressionSection:''
+                },log)
+              }catch(error){
+                failure=(error as {detail?:{code?:string}}).detail?.code??null
+                if(!failure)throw error
+              }
+              expect(state.prompt).toHaveBeenCalledOnce()
+              const params=state.prompt.mock.calls[0]![1]
+              expect(params.data).toBeNull()
+              if(mode==='quiet'){expect(matter).toBeNull();expect(failure).toBeNull()}
+              if(mode==='valid'){expect(matter?.turnPrompt).toBe(lead.turn_prompt);expect(failure).toBeNull()}
+              if(mode==='missing')expect(failure).toBe(PulseFailureCode.PlanningLead)
+              if(mode==='malformed')expect(failure).toBe(PulseFailureCode.PlanningDecision)
+              if(mode==='wrong-types'){
+                expect(failure).toBeNull()
+                expect(matter?.summary).toBe('[object Object]')
+                expect(matter?.turnPrompt).toBe('[object Object]')
+              }
+              console.log('PULSE_PLANNER_RESULT',JSON.stringify({mode,structuredSchemaRequested:params.data!==null,
+                providerFinish:'stop',failure,accepted:matter!==null,
+                summary:matter?.summary??null,turnPrompt:matter?.turnPrompt??null,
+                inferenceCalls:state.prompt.mock.calls.length}))
+            })
+          })
+          PROBE
+          pnpm exec vitest run --config vitest.config.ts test/core/unit/pulse-planner-research.spec.ts test/core/unit/pulse-agenda.spec.ts
+          git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
