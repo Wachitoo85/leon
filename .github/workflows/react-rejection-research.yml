@@ -1,0 +1,181 @@
+name: ReAct rejection research
+on:
+  push:
+    branches: [ci/react-rejection-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "59d863608f3647595f370edb1ce11bdb5c7c1c87"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
+
+      - name: Characterize real agent loop with deterministic provider
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+        run: |
+          cat > "$RUNNER_TEMP/react-probe.txt" <<'REACT_PROBE'
+          
+            it.each(['identical', 'varied', 'corrected'])('research: equivalent toolkit rejection %s', async (mode) => {
+              coreMocks.getFlattenedTools.mockReturnValue([{
+                toolkitId: 'test', toolkitName: 'Test', toolkitDescription: 'Test discovery.',
+                toolId: 'journal', toolName: 'Journal', toolDescription: 'Read and write a journal.'
+              }])
+              coreMocks.getToolFunctions.mockReturnValue({
+                read: { description: 'Read entries.', parameters: { type: 'object', properties: {} } },
+                write: { description: 'Write entries.', parameters: { type: 'object', properties: {} } }
+              })
+              const catalog = buildAgentToolCatalog()
+              const executeFunction = vi.fn(async (entry: AgentCallableFunction, input: string) => ({
+                execution: {
+                  function: entry.qualifiedName, status: 'success' as const,
+                  observation: 'Synthetic journal entry saved.', requestedToolInput: input
+                }
+              }))
+              let invalid = 0
+              let finalizations = 0
+              let selected = false
+              const result = await runAgentLoop({
+                transcript: [{ role: 'user', content: 'Save a synthetic journal entry.' }],
+                catalog, executeFunction, loadAgentSkill: async () => null,
+                maxIterations: 12,
+                callModel: async (_messages, tools, options, state) => {
+                  if (options.isFinalizationAttempt) {
+                    finalizations++
+                    return { textContent: 'The journal entry remains unfinished.' }
+                  }
+                  if (mode === 'corrected' && invalid === 3) {
+                    if (!selected) {
+                      selected = true
+                      return { toolCalls: [toolCall('select-writer', AGENT_TOOLKIT_LOADER_NAME, {
+                        toolkit_id: 'test', tool_id: 'journal', functions: ['journal.write']
+                      })] }
+                    }
+                    if (state.executionHistory.some(e => e.function === 'test.journal.write')) {
+                      return { textContent: 'The synthetic entry was saved.' }
+                    }
+                    expect(tools.some(t => t.function.name === 'test__journal__write')).toBe(true)
+                    return { toolCalls: [toolCall('save-entry', 'test__journal__write', {})] }
+                  }
+                  invalid++
+                  // The rejected tool_id stays identical. Only a field that the loader
+                  // does not reach when it rejects tool_id is varied.
+                  return { toolCalls: [toolCall('invalid-'+invalid, AGENT_TOOLKIT_LOADER_NAME, {
+                    toolkit_id: 'test', tool_id: 'journal.write',
+                    functions: mode === 'varied' ? ['journal.write', 'journal.alias'+invalid] : ['journal.write']
+                  })] }
+                }
+              })
+              const observations = result.transcript.filter(e => e.role === 'tool' &&
+                e.content.includes('tool_id identifies a tool, not a function'))
+              const diagnostics = observations.map(e => e.content.split('\nRepeated unsuccessful operation.')[0])
+              expect(new Set(diagnostics).size).toBe(1)
+              expect(observations.length).toBe(invalid)
+              if (mode === 'corrected') {
+                expect(executeFunction).toHaveBeenCalledOnce()
+                expect(result.answer).toContain('entry was saved')
+              } else {
+                expect(executeFunction).not.toHaveBeenCalled()
+                expect(result.answer).toContain('remains unfinished')
+              }
+              if (mode === 'identical') expect(invalid).toBe(4)
+              console.log('REACT_PROBE_RESULT', JSON.stringify({
+                mode, invalid, finalizations, operationalExecutions: executeFunction.mock.calls.length,
+                identicalDiagnostics: new Set(diagnostics).size,
+                warned: observations.some(e=>e.content.includes('Repeated unsuccessful operation')),
+                stoppedForRejection: result.transcript.some(e=>e.content.includes('Repeated unsuccessful calls stopped execution')),
+                reachedProbeLimit: invalid === 12, answer: result.answer
+              }))
+            })
+          REACT_PROBE
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path('test/agent/unit/react-llm-duty.spec.ts')
+          text = p.read_text()
+          anchor = "describe('continuous agent loop', () => {\n"
+          assert text.count(anchor) == 1
+          p.write_text(text.replace(anchor, anchor + Path(os.environ['RUNNER_TEMP'], 'react-probe.txt').read_text() + '\n', 1))
+          PY
+          pnpm exec vitest run --config vitest.config.ts test/agent/unit/react-llm-duty.spec.ts -t 'research: equivalent toolkit rejection|settles repeated rejected reads|bounds overlapping reads|allows a corrected operation after repeated argument rejection|explains function selection errors'
+          git diff --exit-code HEAD -- server/src package.json pnpm-lock.yaml
