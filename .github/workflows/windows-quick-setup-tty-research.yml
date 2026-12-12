@@ -1,0 +1,127 @@
+name: Windows Quick Setup TTY research
+on:
+  push:
+    branches: [ci/windows-quick-setup-tty-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 59d863608f3647595f370edb1ce11bdb5c7c1c87
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify exact checkout and install dependencies only
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '59d863608f3647595f370edb1ce11bdb5c7c1c87') { throw 'Unexpected HEAD' }
+          pnpm install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Characterize native console inheritance
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path .tty-research/scripts/setup | Out-Null
+          @'
+          import fs from 'node:fs'
+          const result = {
+            node: process.version, stdinTTY: process.stdin.isTTY === true,
+            stdoutTTY: process.stdout.isTTY === true, stderrTTY: process.stderr.isTTY === true,
+            rawMode: false, rawModeError: null
+          }
+          if (typeof process.stdin.setRawMode === 'function') {
+            try {
+              process.stdin.setRawMode(true)
+              result.rawMode = true
+              process.stdin.setRawMode(false)
+            } catch (error) {
+              result.rawModeError = error.code || error.message
+            }
+          }
+          result.preferencePromptReachable = result.stdinTTY && result.stdoutTTY &&
+            process.env.IS_DOCKER !== 'true'
+          fs.writeFileSync(process.env.TTY_REPORT, JSON.stringify(result))
+          console.log('TTY_FIXTURE_DONE')
+          '@ | Set-Content -Encoding utf8 .tty-research/scripts/setup/setup.js
+          @'
+          import fs from 'node:fs'
+          import path from 'node:path'
+          import { spawnSync } from 'node:child_process'
+          import assert from 'node:assert/strict'
+          const dir = process.cwd()
+          const wrapper = path.resolve(dir, '..', 'scripts', 'setup', 'run-setup.js')
+          const reportPath = path.join(dir,'console-report.json')
+          const report = { parent: {stdinTTY: process.stdin.isTTY === true, stdoutTTY: process.stdout.isTTY === true}, cases: {} }
+          function run(name, args, stdio, extra={}) {
+            const resultPath = path.join(dir,name+'.json')
+            const result = spawnSync(process.execPath,args,{
+              cwd:dir,env:{...process.env,CI:'false',IS_DOCKER:'false',
+                LEON_SETUP_UPDATE:'false',LEON_SETUP_PROGRESS:'',TTY_REPORT:resultPath,...extra},
+              stdio,encoding:'utf8',timeout:15000
+            })
+            report.cases[name]={exit:result.status,signal:result.signal,error:result.error?.code??null,
+              stdout:typeof result.stdout==='string'?result.stdout.slice(0,2000):null,
+              stderr:typeof result.stderr==='string'?result.stderr.slice(0,2000):null,
+              child:fs.existsSync(resultPath)?JSON.parse(fs.readFileSync(resultPath,'utf8')):null}
+            fs.writeFileSync(reportPath,JSON.stringify(report))
+          }
+          try {
+            assert(report.parent.stdinTTY && report.parent.stdoutTTY,'new console must be interactive')
+            const direct=['--import','@oxc-node/core/register','scripts/setup/setup.js']
+            run('direct',direct,'inherit')
+            assert(report.cases.direct.exit===0 && report.cases.direct.child?.preferencePromptReachable &&
+              report.cases.direct.child.rawMode,'direct interactive positive control')
+            run('wrapper-inherited',[wrapper],'inherit')
+            assert(report.cases['wrapper-inherited'].exit===0 &&
+              report.cases['wrapper-inherited'].child?.preferencePromptReachable &&
+              report.cases['wrapper-inherited'].child.rawMode,'wrapper inherited positive control')
+            run('wrapper-piped',[wrapper],['pipe','pipe','pipe'])
+            assert(report.cases['wrapper-piped'].exit===0 && report.cases['wrapper-piped'].child,'piped wrapper ran entry')
+            run('json-piped',[wrapper],['pipe','pipe','pipe'],{LEON_SETUP_PROGRESS:'json'})
+            assert(report.cases['json-piped'].exit===0 && report.cases['json-piped'].child &&
+              !report.cases['json-piped'].child.preferencePromptReachable,'noninteractive JSON control')
+            report.complete=true
+          } catch(error) {
+            report.failure=String(error)
+            process.exitCode=1
+          } finally {
+            fs.writeFileSync(reportPath,JSON.stringify(report))
+          }
+          '@ | Set-Content -Encoding utf8 .tty-research/console-parent.mjs
+          @'
+          import json, os, pathlib, subprocess, shutil
+          root = pathlib.Path.cwd()
+          fixture = root / ".tty-research"
+          node = shutil.which("node")
+          assert node and os.name == "nt"
+          # A new native Windows console is required. Pipes in the usual CI runner
+          # alone cannot establish the historical interactive-console failure.
+          process = subprocess.Popen([node, "console-parent.mjs"], cwd=fixture,
+              creationflags=subprocess.CREATE_NEW_CONSOLE)
+          try:
+              code=process.wait(timeout=90)
+          except subprocess.TimeoutExpired:
+              process.kill()
+              process.wait()
+              raise
+          report=fixture/"console-report.json"
+          assert report.is_file(), "native console did not emit evidence"
+          data=json.loads(report.read_text(encoding="utf-8"))
+          print("WINDOWS_TTY_RESULT "+json.dumps(data),flush=True)
+          assert code==0 and data.get("complete"), "interactive positive control or fixture failed"
+          '@ | Set-Content -Encoding utf8 .tty-research/run-probe.py
+          python .tty-research/run-probe.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code HEAD -- scripts/setup package.json pnpm-lock.yaml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
