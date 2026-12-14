@@ -1,0 +1,227 @@
+name: Context recovery streaming research
+on:
+  push:
+    branches: [ci/context-recovery-stream-research]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ec07706b32faf6d2ee9c06f7e6f38c13cce22a62
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: test "$(git rev-parse HEAD)" = "ec07706b32faf6d2ee9c06f7e6f38c13cce22a62"
+
+      - name: Read runtime versions
+        id: versions
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const python = JSON.parse(fs.readFileSync('bin/python/versions.json', 'utf8')).python.split('+')[0].split('.').slice(0, 2).join('.');
+            const uv = JSON.parse(fs.readFileSync('bin/uv/versions.json', 'utf8')).uv;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'python=' + python + '\nuv=' + uv + '\n');
+          "
+
+      - name: Use Python
+        id: python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ steps.versions.outputs.python }}
+
+      - name: Use uv
+        id: uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: true
+          # Keep saved Python dependency caches compact across verification runs.
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.toml
+            **/pyproject.toml
+            !**/.venv/**
+            !**/node_modules/**
+
+      # The action reads the repository's package-manager version before caching.
+      - name: Install pnpm
+        id: pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: pnpm
+
+      # Fast CI uses action-provided runtimes through Leon's existing overrides.
+      # Managed runtime downloads are exercised by the cold-install workflow.
+      - name: Bind CI runtimes
+        env:
+          PYTHON_BINARY: ${{ steps.python.outputs.python-path }}
+          UV_BINARY: ${{ steps.uv.outputs.uv-path }}
+          PNPM_BIN_DIR: ${{ steps.pnpm.outputs.bin_dest }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const values = {
+              LEON_HOME: path.join(process.env.RUNNER_TEMP, 'leon-verification'),
+              LEON_NODE_PATH: process.execPath,
+              LEON_PNPM_PATH: path.join(process.env.PNPM_BIN_DIR, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+              LEON_PYTHON_PATH: process.env.PYTHON_BINARY,
+              LEON_UV_PATH: process.env.UV_BINARY
+            };
+            fs.appendFileSync(process.env.GITHUB_ENV, Object.entries(values).map(([key, value]) => key + '=' + value).join('\n') + '\n');
+          "
+
+      # Postinstall exercises setup and builds both apps and the server once.
+      - name: Install, set up and build Leon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify production sources
+        run: git diff --exit-code HEAD -- server/src tools package.json pnpm-lock.yaml
+
+      - name: Characterize streamed argument transport and native PDF defaults
+        shell: bash
+        env:
+          LEON_NODE_ENV: testing
+        run: |
+          cat > "$RUNNER_TEMP/recovery-stream-probe.txt" <<'PROBE'
+          
+            it.each([
+              {phase:AgentPromptPhase.Acting, kind:'pdf-complete'},
+              {phase:AgentPromptPhase.Recovery, kind:'pdf-complete'},
+              {phase:AgentPromptPhase.Acting, kind:'pdf-omitted'},
+              {phase:AgentPromptPhase.Recovery, kind:'pdf-omitted'},
+              {phase:AgentPromptPhase.Acting, kind:'document-offset'},
+              {phase:AgentPromptPhase.Recovery, kind:'document-offset'}
+            ])('research: recovery fragmented SSE $phase $kind',async ({phase,kind})=>{
+              const fs=await import('node:fs')
+              const manifest=JSON.parse(fs.readFileSync('tools/file_system/file/tool.json','utf8'))
+              const tools=['readPdf','readDocument'].map(functionName=>{
+                const def=manifest.functions[functionName]
+                const parameters=structuredClone(def.parameters)
+                parameters.properties._leonToolCallTitle={type:'string',minLength:1,maxLength:72,
+                  description:'Very short user-facing title describing the immediate goal of this tool call, including its key target when useful.'}
+                parameters.required=[...parameters.required,'_leonToolCallTitle']
+                return {type:'function' as const,function:{name:'file_system__file__'+functionName,
+                  description:['file_system.file.'+functionName+': '+def.description,def.progressive_guidance].filter(Boolean).join('\n\n'),parameters}}
+              })
+              const model=path.resolve('Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf')
+              const log=vi.spyOn(LlamaCPPLLMProvider as unknown as {writeServerLogLine(line:string):void},'writeServerLogLine').mockImplementation(()=>undefined)
+              const get=vi.spyOn(axios,'get').mockImplementation(async url=>({data:String(url).endsWith('/props')
+                ?{model_path:model,default_generation_settings:{n_ctx:131072}}:{data:[{id:model}]}}))
+              const post=vi.spyOn(axios,'post').mockResolvedValue({data:{input_tokens:100}})
+              const provider=new LlamaCPPLLMProvider({...TARGET,provider:LLMProviders.LlamaCPP,model})
+              const name=kind==='document-offset'?'file_system__file__readDocument':'file_system__file__readPdf'
+              const raw=kind==='document-offset'
+                ? {path:'/synthetic/report.txt',options:{offsetChars:6000,maxChars:2000},_leonToolCallTitle:'Read next document chunk'}
+                : {path:'/synthetic/book.pdf',options:kind==='pdf-omitted'?{maxChars:26000,ocr:false}:{maxChars:26000,pageCount:8,startPage:205},
+                    _leonToolCallTitle:'Read pages 205-212'}
+              const expectedDispatcher=phase===AgentPromptPhase.Acting
+              const seen:Array<Record<string,unknown>>=[]
+              const provisional:OpenAIToolCall[]=[]
+              const fetch=vi.fn().mockImplementation(async (_url,init)=>{
+                const body=JSON.parse(init.body)
+                const wireName=expectedDispatcher?'execute_loaded_function':name
+                expect(body.stream).toBe(true)
+                expect(body.tools.some((t:any)=>t.function.name===wireName)).toBe(true)
+                const args=JSON.stringify(expectedDispatcher?{name,arguments:raw}:raw)
+                const pieces=args.match(/.{1,7}/g)!
+                expect(pieces.join('')).toBe(args)
+                const events=pieces.map((piece,index)=>({
+                  id:'synthetic-stream',object:'chat.completion.chunk',created:1,model:'fixture-model',
+                  choices:[{index:0,finish_reason:null,delta:{...(index===0?{role:'assistant'}:{}),
+                    tool_calls:[{index:0,...(index===0?{id:'call-next',type:'function'}:{}),
+                    function:{...(index===0?{name:wireName}:{}),arguments:piece}}]}}]
+                }))
+                const final={id:'synthetic-stream',object:'chat.completion.chunk',created:1,model:'fixture-model',
+                  choices:[{index:0,delta:{},finish_reason:'tool_calls'}]}
+                const wire=[...events,final].map(e=>'data: '+JSON.stringify(e)+'\n\n').join('')+'data: [DONE]\n\n'
+                seen.push({wireName,tools:body.tools.map((t:any)=>t.function.name),fragmentCount:pieces.length,rawWireArguments:args,
+                  paginationInTools:JSON.stringify(body.tools).includes('startPage'),
+                  paginationInMessages:JSON.stringify(body.messages).includes('startPage')})
+                return new Response(wire,{headers:{'content-type':'text/event-stream'}})
+              })
+              vi.stubGlobal('fetch',fetch)
+              try{
+                const history:Exclude<PromptOrChatHistory,string>=[
+                  {role:'user',content:'Read the synthetic document sequentially.'},
+                  {role:'assistant',content:'',toolCalls:[{id:'prev',type:'function',function:{name:'file_system__file__readPdf',
+                    arguments:JSON.stringify({path:'/synthetic/book.pdf',options:{startPage:197,pageCount:8,maxChars:26000},_leonToolCallTitle:'Read pages 197-204'})}}]},
+                  {role:'tool',toolCallId:'prev',toolName:'file_system__file__readPdf',content:'Synthetic previous range complete; nextPage=205.'}
+                ]
+                const response=await provider.runChatCompletion(history,{
+                  ...createCompletionParams(null),tools,toolChoice:'auto',promptCachePhase:phase,shouldStream:true,
+                  onToolCall:call=>provisional.push(structuredClone(call))
+                })
+                const decoded=response.data.choices[0].message.tool_calls
+                expect(seen).toHaveLength(1)
+                expect(decoded).toHaveLength(1)
+                expect(decoded[0].function.name).toBe(name)
+                expect(JSON.parse(decoded[0].function.arguments)).toEqual(raw)
+                console.log('RECOVERY_STREAM_PROBE_RESULT',JSON.stringify({phase,kind,seen,decoded:JSON.parse(decoded[0].function.arguments),
+                  provisionalCalls:provisional.length,exactArgumentsPreserved:true}))
+              }finally{provider.dispose();get.mockRestore();post.mockRestore();log.mockRestore()}
+            })
+          PROBE
+          cat > "$RUNNER_TEMP/recovery-reader-probe.txt" <<'PROBE'
+          
+          it('research: native numbered PDF range and omitted pagination',async()=>{
+            directory=await fs.mkdtemp(path.join(os.tmpdir(),'leon-recovery-numbered-'))
+            const file=path.join(directory,'numbered.pdf')
+            const count=4
+            const pageIds=Array.from({length:count},(_,i)=>4+i*2)
+            const objects=[
+              '<< /Type /Catalog /Pages 2 0 R >>',
+              '<< /Type /Pages /Kids ['+pageIds.map(id=>id+' 0 R').join(' ')+'] /Count '+count+' >>',
+              '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
+            ]
+            for(let i=0;i<count;i++){
+              const stream='BT /F1 18 Tf 30 100 Td (SYNTHETIC PAGE MARKER '+(i+1)+') Tj ET'
+              objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 160] /Resources << /Font << /F1 3 0 R >> >> /Contents '+(pageIds[i]!+1)+' 0 R >>',
+                '<< /Length '+stream.length+' >>\nstream\n'+stream+'\nendstream')
+            }
+            let pdf='%PDF-1.4\n'
+            const offsets=[0]
+            for(const [i,obj] of objects.entries()){offsets.push(pdf.length);pdf+=(i+1)+' 0 obj\n'+obj+'\nendobj\n'}
+            const xref=pdf.length
+            pdf+='xref\n0 '+offsets.length+'\n0000000000 65535 f \n'+offsets.slice(1).map(o=>String(o).padStart(10,'0')+' 00000 n \n').join('')+
+              'trailer\n<< /Size '+offsets.length+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n'
+            await fs.writeFile(file,pdf)
+            reader=new DocumentReader()
+            const first=(await reader.readPdf(file,{startPage:2,pageCount:2,maxChars:26000,ocr:false})).data
+            expect(first).toMatchObject({totalPages:4,nextPage:4,pages:[
+              {page:2,text:expect.stringContaining('SYNTHETIC PAGE MARKER 2')},
+              {page:3,text:expect.stringContaining('SYNTHETIC PAGE MARKER 3')}]})
+            const continued=(await reader.readPdf(file,{startPage:first.nextPage as number,pageCount:1,maxChars:26000,ocr:false})).data
+            expect(continued).toMatchObject({totalPages:4,nextPage:null,pages:[{page:4,text:expect.stringContaining('SYNTHETIC PAGE MARKER 4')}]})
+            const missing=(await reader.readPdf(file,{maxChars:26000,ocr:false})).data
+            expect(missing).toMatchObject({totalPages:4,nextPage:2,pages:[{page:1,text:expect.stringContaining('SYNTHETIC PAGE MARKER 1')}]})
+            console.log('RECOVERY_NATIVE_PDF_RESULT',JSON.stringify({first: first.pages,firstNext:first.nextPage,continued:continued.pages,continuedNext:continued.nextPage,omitted:missing.pages,omittedNext:missing.nextPage}))
+          })
+          PROBE
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          for name, anchor, probe in [
+            ('test/agent/unit/ai-sdk-remote-llm-provider.spec.ts', "describe('AISDKRemoteLLMProvider', () => {\n", 'recovery-stream-probe.txt'),
+            ('test/core/integration/document-reader.spec.ts', "it('extracts, caches, invalidates and renders PDF evidence without a model call', async () => {\n", 'recovery-reader-probe.txt')
+          ]:
+            p = Path(name)
+            s = p.read_text()
+            assert s.count(anchor) == 1
+            snippet = (temp/probe).read_text() + '\n'
+            p.write_text(s.replace(anchor, (anchor+snippet) if 'provider.spec' in name else (snippet+anchor), 1))
+          PY
+          pnpm exec vitest run --config vitest.config.ts test/agent/unit/ai-sdk-remote-llm-provider.spec.ts test/core/integration/document-reader.spec.ts -t 'research: recovery fragmented SSE|research: native numbered PDF range'
+          git diff --exit-code HEAD -- server/src tools package.json pnpm-lock.yaml
